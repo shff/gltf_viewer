@@ -45,6 +45,19 @@
           <input id="files" type="file" multiple hidden>
           <p>GLB or glTF with its textures and buffers</p>
           <label id="model-choice" hidden>Model to open <select id="model-select"></select></label>
+          <label>Max texture dimension
+            <select id="texture-size">
+              <option value="0">Original</option>
+              <option value="4096">4096 (4K)</option>
+              <option value="2048">2048 (2K)</option>
+              <option value="1024">1024 (1K)</option>
+              <option value="512">512</option>
+              <option value="256">256</option>
+              <option value="128">128</option>
+              <option value="64">64</option>
+            </select>
+          </label>
+          <p id="texture-size-status" role="status"></p>
           <p id="status" role="status"></p>
         </section>
         <section class="panel" id="materials" hidden>
@@ -71,6 +84,13 @@
       </aside>
     </div>
   </main>
+  <dialog id="texture-preview" class="panel" aria-labelledby="texture-preview-title">
+    <header>
+      <h2 id="texture-preview-title"></h2>
+      <form method="dialog"><button autofocus aria-label="Close preview">×</button></form>
+    </header>
+    <div id="texture-preview-content"></div>
+  </dialog>
   <script src="viewer.js" defer></script>
 </body>
 </html>

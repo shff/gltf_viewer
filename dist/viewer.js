@@ -12,6 +12,8 @@ const presets = {
   sunset: [[5, 2.4, .8], [1, .8, 2], [.58, .29, .16], [2.6, 1.3, .45], [.55, .45, 1]],
 };
 let model, loadVersion = 0, environment = "studio";
+const textureSources = new WeakMap();
+const bitmapOptions = { colorSpaceConversion: "none", premultiplyAlpha: "none" };
 let yaw = .55, pitch = .25, zoom = 1, rotating = false;
 
 try {
@@ -99,11 +101,17 @@ function start() {
     $("maps").replaceChildren();
     $("status").textContent = "";
     $("texture-status").textContent = "";
+    $("texture-size").value = "0";
+    $("texture-size-status").textContent = "";
     buttons[0].click();
     $("exposure").value = 1;
     $("exposure").oninput();
     if (rotating) $("rotate").click();
     frame();
+  };
+  $("texture-size").onchange = refreshTextureSizes;
+  $("texture-preview").onclose = event => {
+    if (!event.currentTarget.open) $("texture-preview-content").replaceChildren();
   };
   $("material").onchange = () => {
     $("texture-status").textContent = "";
@@ -280,6 +288,7 @@ async function loadModel(assets, selectedPath) {
     }
     dispose(model);
     model = next;
+    refreshTextureSizes();
     $("model-name").textContent = file.name;
     $("status").textContent = "";
     $("texture-status").textContent = "";
@@ -508,25 +517,106 @@ function multiply(a, b) {
 }
 
 async function uploadTexture(blob, sampler = {}) {
-  const image = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+  const image = await createImageBitmap(blob, bitmapOptions);
   const texture = gl.createTexture();
+  const source = { blob, width: image.width, height: image.height };
   try {
-    if (Math.max(image.width, image.height) > gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
-      throw new Error("Image exceeds the GPU texture size limit.");
-    }
+    while (!(await resizeTexture(texture, source, image))) {}
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, sampler.minFilter ?? gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, sampler.magFilter ?? gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, sampler.wrapS ?? gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, sampler.wrapT ?? gl.REPEAT);
-    gl.generateMipmap(gl.TEXTURE_2D);
+    textureSources.set(texture, source);
     return texture;
   } catch (error) {
     gl.deleteTexture(texture);
     throw error;
   } finally {
     image.close();
+  }
+}
+
+function decodeTextureBitmap(source, size) {
+  const scale = size / Math.max(source.width, source.height);
+  return createImageBitmap(source.blob, {
+    ...bitmapOptions,
+    resizeWidth: Math.max(1, Math.round(source.width * scale)),
+    resizeHeight: Math.max(1, Math.round(source.height * scale)),
+    resizeQuality: "high",
+  });
+}
+
+function targetTextureSize(source) {
+  const longest = Math.max(source.width, source.height);
+  return Math.min(longest, Number($("texture-size").value) || longest);
+}
+
+async function resizeTexture(texture, source, original) {
+  const size = targetTextureSize(source);
+  if (source.size === size) return true;
+  if (size > gl.getParameter(gl.MAX_TEXTURE_SIZE)) {
+    throw new Error("Image exceeds the GPU texture size limit.");
+  }
+  const image = (size === Math.max(source.width, source.height) && original)
+    || await decodeTextureBitmap(source, size);
+  try {
+    if (targetTextureSize(source) !== size) return false;
+    if (!original && !gl.isTexture(texture)) return true;
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    source.size = size;
+    return true;
+  } finally {
+    if (image !== original) image.close();
+  }
+}
+
+async function showTexturePreview(texture, name) {
+  const dialog = $("texture-preview");
+  const content = $("texture-preview-content");
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  status.textContent = "Loading preview…";
+  $("texture-preview-title").textContent = name;
+  content.replaceChildren(status);
+  dialog.showModal();
+  try {
+    const source = textureSources.get(texture);
+    const image = await decodeTextureBitmap(source, source.size);
+    try {
+      if (!dialog.open || status.parentNode !== content) return;
+      const preview = document.createElement("canvas");
+      preview.setAttribute("role", "img");
+      preview.setAttribute("aria-label", name);
+      preview.width = image.width;
+      preview.height = image.height;
+      preview.getContext("2d").drawImage(image, 0, 0);
+      status.textContent = image.width + " × " + image.height;
+      content.prepend(preview);
+    } finally {
+      image.close();
+    }
+  } catch (error) {
+    status.textContent = "Preview unavailable: " + error.message;
+  }
+}
+
+async function refreshTextureSizes() {
+  const asset = model;
+  const selection = $("texture-size").value;
+  const status = $("texture-size-status");
+  status.textContent = "";
+  if (!asset) return;
+  const textures = [
+    ...asset.textures,
+    ...asset.materials.flatMap(material => Object.values(material.overrides).map(map => map.texture)),
+  ];
+  const results = await Promise.allSettled(textures.map(texture => resizeTexture(texture, textureSources.get(texture))));
+  const failure = results.find(result => result.status === "rejected");
+  if (failure && model === asset && $("texture-size").value === selection) {
+    status.textContent = failure.reason.message;
   }
 }
 
@@ -614,6 +704,16 @@ function showMaps() {
       }
     });
     actions.append(input, choose);
+    const map = override ?? original;
+    if (map) {
+      const preview = document.createElement("button");
+      preview.className = "preview-button";
+      preview.textContent = "↗";
+      preview.title = "Preview " + label;
+      preview.setAttribute("aria-label", preview.title);
+      preview.onclick = () => showTexturePreview(map.texture, filename.textContent);
+      actions.prepend(preview);
+    }
     if (override) {
       const restore = document.createElement("button");
       restore.textContent = "Clear";

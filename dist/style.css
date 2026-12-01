@@ -59,6 +59,13 @@ input[type="range"] { display: block; width: 100%; margin: 8px 0 0; accent-color
 .map { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; font-size: .875rem; }
 .map small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .map-actions { display: flex; gap: 4px; }
+.map-actions .preview-button { padding-inline: 8px; }
+#texture-preview { width: min(360px, calc(100% - 32px)); color: inherit; }
+#texture-preview::backdrop { background: #0008; }
+#texture-preview header { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
+#texture-preview h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+#texture-preview canvas { height: auto; max-height: 55vh; object-fit: contain; cursor: auto; }
+#texture-preview-content { margin-top: 12px; }
 @media (max-width: 740px) {
   .workspace { grid-template-columns: 1fr; }
   .viewport { position: relative; top: 0; height: 55svh; }
