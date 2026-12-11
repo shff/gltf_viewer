@@ -1,10 +1,21 @@
 const $ = id => document.getElementById(id);
 const canvas = $("viewport");
 const gl = canvas.getContext("webgl2", { alpha: true, antialias: true });
+const maskStem = name => {
+  const stem = name.split("/").at(-1).toLowerCase().replace(/\.[^.]+$/, "");
+  const combined = stem.match(/^(.+?)[_ -](?:diffuse|diff|basecolor|base_color|albedo)[-](.+?)[_ -](?:alpha|opacity|mask)(?:[_ -](?:1k|2k|4k))?$/);
+  return (combined && combined[1] === combined[2] ? combined[1] : stem)
+    .replace(/(?:[_ -](?:diffuse|diff|basecolor|base_color|albedo|alpha|opacity|mask|1k|2k|4k))+$/g, "");
+};
+const maskKey = name => {
+  const stem = name.split("/").at(-1).toLowerCase().replace(/\.(?:png|jpe?g|webp|bmp)$/i, "");
+  const combined = stem.match(/-(.+?)[_ -](?:alpha|opacity|mask)(?:[_ -](?:1k|2k|4k))?$/);
+  return combined ? combined[1] : maskStem(name);
+};
 const slots = [
   ["base", "Base color"], ["normal", "Normal"], ["roughness", "Roughness"],
   ["metallic", "Metallic"], ["ao", "Ambient occlusion"], ["emissive", "Emissive"],
-  ["packed", "Packed PBR (ORM / ARM / RMA / MRA)"],
+  ["packed", "Packed PBR (ORM / ARM / RMA / MRA)"], ["alpha", "Alpha mask"],
 ];
 const presets = {
   studio: [[4, 3.6, 3.2], [1.5, 1.9, 2.7], [.38, .42, .55], [1.7, 1.6, 1.45], [.58, .72, 1.1]],
@@ -196,7 +207,7 @@ function start() {
         const packedLayout = overrides.packed?.layout ?? 0;
         gl.uniform1i(uniforms.packedLayout, packedLayout);
         gl.uniform1f(uniforms.aoStrength, overrides.ao || packedLayout ? 1 : definition.occlusionTexture?.strength ?? 1);
-        gl.uniform1i(uniforms.alphaMode, definition.alphaMode === "MASK" ? 1 : definition.alphaMode === "BLEND" ? 2 : 0);
+        gl.uniform1i(uniforms.alphaMode, definition.alphaMode === "BLEND" ? 2 : definition.alphaMode === "MASK" || overrides.alpha || original.alpha ? 1 : 0);
         gl.uniform1f(uniforms.cutoff, definition.alphaCutoff ?? .5);
         gl.uniform1i(uniforms.unlit, Number(Boolean(definition.extensions?.KHR_materials_unlit)));
         const channels = [], uvSets = [];
@@ -204,7 +215,7 @@ function start() {
           const usesPackedAO = key === "ao" && !overrides.ao && packedLayout;
           const map = usesPackedAO ? overrides.packed : overrides[key] ?? original[key];
           channels.push(usesPackedAO && packedLayout > 1 ? 2 : map ? 0 : -1);
-          uvSets.push(map?.uv ?? 0);
+          uvSets.push(map?.uv ?? (key === "alpha" ? (overrides.base ?? original.base)?.uv : 0) ?? 0);
           gl.activeTexture(gl.TEXTURE0 + index);
           gl.bindTexture(gl.TEXTURE_2D, map?.texture ?? white);
         });
@@ -494,6 +505,31 @@ async function decodeModel(next, path, file, assets) {
     original.normal = await originalMap(definition.normalTexture);
     original.ao = await originalMap(definition.occlusionTexture);
     original.emissive = await originalMap(definition.emissiveTexture);
+    if (original.base && definition.alphaMode !== undefined && definition.alphaMode !== "OPAQUE") {
+      const baseNames = original.base.names.map(maskKey);
+      const matches = assets.filter(([name]) => {
+        const stem = name.split("/").at(-1).toLowerCase().replace(/\.[^.]+$/, "");
+        return /(?:^|[_ -])(?:alpha|opacity|mask)(?:[_ -]|$)/.test(stem) &&
+          baseNames.includes(maskStem(stem));
+      });
+      const embeddedMasks = (json.images ?? []).filter(image =>
+        /(?:^|[_ -])(?:alpha|opacity|mask)(?:[_ -]|$)/i.test(image.name ?? "") &&
+        !/(?:^|[_ -])(?:diffuse|diff|basecolor|base_color|albedo)(?:[_ -]|$)/i.test(image.name ?? "") &&
+        baseNames.includes(maskStem(image.name))
+      );
+      if (embeddedMasks.length === 1 || matches.length === 1) {
+        try {
+          const image = embeddedMasks.length === 1 ? embeddedMasks[0] : undefined;
+          const blob = image ? (image.uri ? await resolve(image.uri) :
+            new Blob([viewFor(image.bufferView)], { type: image.mimeType })) : matches[0][1];
+          const texture = await uploadTexture(blob);
+          next.textures.push(texture);
+          original.alpha = { texture, names: [image?.name ?? matches[0][1].name], uv: original.base.uv };
+        } catch {
+          // An optional mask should not prevent the model from loading.
+        }
+      }
+    }
   }
 }
 
@@ -730,6 +766,12 @@ function showMaps() {
     row.append(info, actions);
     $("maps").append(row);
   }
+  if (!material.overrides.alpha && !material.original.alpha &&
+      material.original.base?.names.some(name => /[-_](?:alpha|opacity|mask)(?:[_ -]|$)/i.test(name))) {
+    const note = document.createElement("p");
+    note.textContent = "This material names an alpha mask, but the mask is not in the model. Choose the alpha image below.";
+    $("maps").append(note);
+  }
 }
 
 async function applySet(files, selectedSlot, previousSlot) {
@@ -746,6 +788,7 @@ async function applySet(files, selectedSlot, previousSlot) {
     const layoutName = name.match(/(?:^|[^a-z])(orm|arm|rma|mra)(?:[^a-z]|$)/)?.[1];
     const layout = { orm: 1, arm: 1, rma: 2, mra: 3 }[layoutName] ?? 0;
     const key = selectedSlot ?? (
+      /(?:^|[_ -])(?:alpha|opacity|mask)(?:$|[_ -])/.test(name) ? "alpha" :
       layout || /metal(?:lic|ness)?[_ -]?rough/.test(name) ? "packed" :
       /base[_ -]?colou?r|albedo|diffuse|color|colour|(?:^|[_ -])b$/.test(name) ? "base" :
       /normal|(?:^|[_ -])nrm(?:$|[_ -])|(?:^|[_ -])n$/.test(name) ? "normal" :
@@ -787,6 +830,28 @@ async function applySet(files, selectedSlot, previousSlot) {
       if (material.versions[key] === version) messages.push("Could not open " + file.name + ".");
     }
   }));
+  const mask = assignments.get("alpha")?.file;
+  if (mask) {
+    const matches = asset.materials.filter(item => item !== material &&
+      item.definition.alphaMode && item.definition.alphaMode !== "OPAQUE" && item.original.base?.names.some(
+      name => maskKey(name) === maskStem(mask.name)
+    ));
+    await Promise.all(matches.map(async item => {
+      const version = (item.versions.alpha ?? 0) + 1;
+      item.versions.alpha = version;
+      try {
+        const texture = await uploadTexture(mask);
+        if (model !== asset || item.versions.alpha !== version) {
+          gl.deleteTexture(texture);
+          return;
+        }
+        if (item.overrides.alpha) gl.deleteTexture(item.overrides.alpha.texture);
+        item.overrides.alpha = { texture, name: mask.name, file: mask, layout: 0 };
+      } catch {
+        if (model === asset && item.versions.alpha === version) messages.push("Could not open " + mask.name + ".");
+      }
+    }));
+  }
   if (model === asset && asset.materials[$("material").selectedIndex] === material) {
     const labels = applied.filter(Boolean).map(key => key === "packed" ? "packed PBR" : slots.find(([slot]) => slot === key)[1].toLowerCase());
     if (labels.length) messages.unshift("Applied " + new Intl.ListFormat("en").format(labels) + ".");
@@ -831,8 +896,8 @@ function fragmentSource() {
   in vec2 uv, secondUV;
   in vec4 vertexColor, t;
   out vec4 pixel;
-  uniform sampler2D baseMap, normalMap, roughnessMap, metallicMap, aoMap, emissiveMap, packedMap;
-  uniform int channels[7], uvSet[7], alphaMode, packedLayout;
+  uniform sampler2D baseMap, normalMap, roughnessMap, metallicMap, aoMap, emissiveMap, packedMap, alphaMap;
+  uniform int channels[8], uvSet[8], alphaMode, packedLayout;
   uniform bool unlit;
   uniform vec4 baseFactor;
   uniform vec3 camera, keyLight, fillLight, skyTop, skyKey, skyRim, emissiveFactor;
@@ -872,6 +937,7 @@ function fragmentSource() {
   }
   void main() {
     vec4 base = texture(baseMap, coords(0));
+    if (channels[7] >= 0) base.a *= texture(alphaMap, coords(7)).r;
     base = vec4(linearRGB(base.rgb), base.a) * baseFactor * vertexColor;
     if (alphaMode == 1 && base.a < cutoff) discard;
     vec3 norm = length(n) > .00001 ? normalize(n) : normalize(cross(dFdx(p), dFdy(p)));
